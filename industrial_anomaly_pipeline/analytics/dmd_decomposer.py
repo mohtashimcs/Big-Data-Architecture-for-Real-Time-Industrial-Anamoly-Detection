@@ -1,12 +1,14 @@
 """
-Engine 1: Mathematical Fast-Track (VersaGuardian-inspired).
+Engine 1: Mathematical Fast-Track.
 
 Two closed-form ingredients, both O(window_size * n_features^2) or cheaper
 at inference time (a handful of matrix multiplies + one small SVD at fit
 time only), which is what lets this engine clear the sub-20ms SLA even on
 a single CPU core:
 
-  1. Seasonal-Trend decomposition (STL), fit once on the normal baseline to
+  1. Seasonal-Trend decomposition (STL) when windows hold at least two periods,
+     otherwise a moving-average residual (v1's benchmark used 30-sample windows
+     with a 30-sample period, so it always took this fallback). Fit once on the normal baseline to
      learn the expected per-channel residual-energy distribution. Each
      incoming window is decomposed independently at scoring time and
      compared to that baseline -- a streaming approximation of continuous
@@ -78,7 +80,10 @@ def _stl_residual(series: np.ndarray, period: int) -> np.ndarray:
 def _moving_average(series: np.ndarray, k: int) -> np.ndarray:
     k = max(1, min(k, len(series)))
     kernel = np.ones(k) / k
-    return np.convolve(series, kernel, mode="same")
+    # Repeat the edge values: zero padding would turn any channel with a large
+    # offset into a huge artificial residual at both ends of the window.
+    padded = np.pad(series, (k // 2, k - 1 - k // 2), mode="edge")
+    return np.convolve(padded, kernel, mode="valid")
 
 
 def _fit_stl_baseline(normal_windows: np.ndarray, period: int) -> STLBaseline:
@@ -187,6 +192,12 @@ class DMDSTLDetector(BaseAnomalyDetector):
                 self.name, int(nan_mask.sum()),
             )
 
+        if normal_windows.shape[1] < 2 * self.stl_period:
+            logger.warning(
+                "%s: STL needs two periods (%d samples) but windows have %d; using the "
+                "moving-average residual instead",
+                self.name, 2 * self.stl_period, normal_windows.shape[1],
+            )
         start = time.perf_counter()
         self._n_features = normal_windows.shape[2]
         self._channel_mean = normal_windows.reshape(-1, self._n_features).mean(axis=0)

@@ -11,7 +11,7 @@
     font-size: 7.6pt;
     line-height: 1.28;
     color: #111;
-    margin: 0;
+    margin: 0; padding: 0 2pt;
   }
   .accent { color: #1c5cab; }
   h1 {
@@ -46,7 +46,7 @@
   table.k th:nth-child(2), table.k td:nth-child(2) { text-align: left; }
   table.k thead tr { border-bottom: 1pt solid #333; }
 
-  .qa { margin-bottom: 3pt; }
+  .qa { margin-bottom: 3pt; break-inside: avoid; }
   .qa .q { font-weight: bold; }
   .qa .q::before { content: "Q: "; color: #1c5cab; }
   .qa .a::before { content: "A: "; font-weight: bold; }
@@ -55,97 +55,16 @@
 </style>
 </head>
 <body>
-
-<h1>Real-Time Industrial Anomaly Detection &mdash; Defense Cheat Sheet</h1>
-<div class="subtitle">Scalable Big Data Architecture for Real-Time Industrial Anomaly Detection in Multivariate Time-Series</div>
-
-<div class="thesis"><b>Thesis (say this first):</b> Most systems pick one anomaly-detection model and live with its speed/accuracy tradeoff. This system runs a fast closed-form engine (DMD+STL) and a deep autoencoder behind one identical interface &mdash; so the tradeoff itself becomes measurable, and the empirical burst-load test proves it's real: the fast engine holds &lt;15ms p99 latency where the autoencoder's p99 blows past 150ms.</div>
-
-<div class="cols">
-
-<div class="block">
-<h2>1&nbsp;&middot;&nbsp;The Problem</h2>
-<p>Industrial sensors stream continuously; you must flag abnormal behavior <b>fast</b> (hard SLA: <span class="num">&lt;20ms</span>/window) and <b>without labels</b> (train only on normal data, flag deviations &mdash; unsupervised). Most papers optimize accuracy only and ignore whether the model could actually run at required speed. That gap is this paper's reason for existing.</p>
-</div>
-
-<div class="block">
-<h2>2&nbsp;&middot;&nbsp;Architecture (4 layers)</h2>
-<ul>
-<li><code>ingestion/</code> &mdash; asyncio producers &rarr; bounded queue &rarr; consumer batches sliding windows &rarr; thread pool scores them (never blocks intake).</li>
-<li><code>analytics/</code> &mdash; two engines, one shared interface <code>BaseAnomalyDetector</code> (Strategy pattern) &rarr; swappable, fair head-to-head comparison.</li>
-<li><code>evaluation/</code> &mdash; fuses engine error + regime distance &rarr; dynamic threshold &rarr; anomaly / not.</li>
-<li><code>benchmarks/</code> &mdash; measures accuracy, latency, and burst behavior; produces every number/figure in the paper.</li>
-</ul>
-</div>
-
-<div class="block">
-<h2>3&nbsp;&middot;&nbsp;Engine 1: DMD + STL (fast-track)</h2>
-<p><b>DMD:</b> assume <i>x</i>(t+1) &asymp; A&middot;x(t). Fit A once via one SVD on normal data (no gradient descent). At inference: how wrong was A's prediction? &rarr; <code>dmd_prediction_error</code>.</p>
-<p><b>STL:</b> split signal into seasonal + trend + residual. Residual should be small noise if normal; a big residual = anomaly &rarr; <code>stl_residual_energy</code>.</p>
-<p>Score = 50/50 blend of both. <b>Why fast:</b> fit = one SVD (ms); score = one matrix multiply (sub-ms), no iteration ever.</p>
-</div>
-
-<div class="block">
-<h2>4&nbsp;&middot;&nbsp;Engine 2: Autoencoder</h2>
-<p>Neural net trained to compress &amp; reconstruct <i>normal</i> windows only. Good at reconstructing normal shapes, bad at anomalous ones (never saw them) &rarr; high reconstruction MSE = anomaly.</p>
-<p><b>LSTM variant:</b> true sequence model, any window length. <b>Dense variant:</b> flattens window, cheaper/faster but locked to one window length (dimension-mismatch guard needed &mdash; see Bug Audit B).</p>
-<p>Result: Dense AE &asymp; DMD's latency, keeps LSTM's accuracy &rarr; the LSTM's <i>recurrence</i>, not "being a neural net," is what costs the latency.</p>
-</div>
-
-<div class="block">
-<h2>5&nbsp;&middot;&nbsp;Evaluation Engine</h2>
-<p><b>Composite score</b> (harmonic mean of distance-to-normal-regime <i>d</i> and engine error <i>e</i>):</p>
-<div class="formula">score = 2&middot;d&middot;e / (d+e+&epsilon;), &epsilon;=1e-8</div>
-<p>Harmonic mean &mdash; not average &mdash; because it's dominated by the <i>smaller</i> input: a window only looks normal if <b>both</b> signals agree. One good signal can't mask one bad one.</p>
-<p><b>Dynamic threshold:</b> rolling <span class="num">mean+3&sigma;</span> of last 500 "passed" scores. Bug found empirically: if baseline drifts, every new-normal score exceeds the stale threshold and never updates it &rarr; stuck forever. Fix: after 50 consecutive flags, force-recalibrate from the recent run. This alone took TCM5 F1 <span class="num">0.249&rarr;0.391</span>.</p>
-</div>
-
-<div class="block">
-<h2>6&nbsp;&middot;&nbsp;Bug Audit (5 categories, 56 tests)</h2>
-<ul>
-<li><b>Concurrency:</b> ThreadPoolExecutor's internal queue is <i>unbounded</i> &rarr; would leak memory under load. Fixed with a semaphore that bounds in-flight windows &amp; backpressures the whole chain.</li>
-<li><b>Dimension mismatch:</b> Dense AE / DMD now raise clear errors on wrong channel count or window length, instead of crashing inside numpy/PyTorch.</li>
-<li><b>PyTorch leakage:</b> every inference wrapped in <code>torch.no_grad()</code> + <code>.eval()</code> &mdash; verified via a grad-spy test and a determinism test.</li>
-<li><b>Div-by-zero:</b> harmonic mean &amp; threshold &sigma; both floored at &epsilon;=1e-8.</li>
-<li><b>NaN/Inf:</b> sanitized at ingestion with a causal running-mean impute, flagged via <code>was_sanitized</code>.</li>
-<li><b>Found only by running the full experiment:</b> C-MAPSS "normal" train split secretly contained near-failure data (trimmed to match test's anomaly horizon) + the threshold-drift bug above.</li>
-</ul>
-</div>
-
-</div>
-
-<table class="k">
-<caption style="font-size:7.4pt; font-weight:bold; text-align:left; margin-bottom:2pt;">7 &middot; Key Numbers (memorize these)</caption>
-<thead><tr><th>Metric</th><th>NASA C-MAPSS (real)</th><th>TCM5 (synthetic)</th></tr></thead>
-<tbody>
-<tr><td>AUC-ROC (DMD / LSTM AE)</td><td>0.647 / 0.597</td><td>1.000 / 0.993</td></tr>
-<tr><td>F1 (DMD / LSTM AE)</td><td>0.077 / 0.194</td><td>0.680 / 0.716</td></tr>
-<tr><td>Nominal p99 latency (DMD / LSTM AE)</td><td>0.48ms / 2.74ms</td><td>0.20ms / 3.17ms</td></tr>
-<tr><td>Extreme-burst p99 (DMD / LSTM AE)</td><td>14.0ms / 179.5ms</td><td>1.5ms / 153.7ms</td></tr>
-<tr><td>Extreme-burst SLA violations (DMD / LSTM AE)</td><td>1/50 / 22/49</td><td>0/58 / 25/45</td></tr>
-<tr><td>Engine fit/init time</td><td colspan="2">DMD: 18&ndash;156ms &nbsp;|&nbsp; AE: 0.2&ndash;5.8s (target was &lt;20 min)</td></tr>
-</tbody>
-</table>
-
-<div class="cols" style="margin-top:6pt;">
-<div class="block">
-<h2>8&nbsp;&middot;&nbsp;Anticipated Q&amp;A</h2>
-<div class="qa"><div class="q">Why harmonic mean, not average?</div><div class="a">Can't be fooled by one good signal masking one bad one &mdash; needs <i>both</i> low.</div></div>
-<div class="qa"><div class="q">Why is C-MAPSS's F1/AUC so much lower than TCM5's?</div><div class="a">Gradual continuous degradation (fuzzy label boundary) vs. TCM5's discrete injected anomaly (clean boundary). Not a bug &mdash; an honest property of the task; AUC&asymp;1.0 there would be suspicious.</div></div>
-</div>
-<div class="block">
-<h2>&nbsp;</h2>
-<div class="qa"><div class="q">Why drop 60%+ of packets in the extreme burst?</div><div class="a">Deliberately 5&ndash;8&times; beyond provisioned capacity, to find the breaking point. Point isn't "never drop" &mdash; it's "degrade safely (bounded memory, no crash) instead of falling over."</div></div>
-<div class="qa"><div class="q">Why 2 datasets, one real one synthetic?</div><div class="a">NASA = real, messy, gradual degradation. TCM5 = controlled, reproducible, license-free ground truth to validate the pipeline itself works before trusting messier real data.</div></div>
-</div>
-<div class="block">
-<h2>&nbsp;</h2>
-<div class="qa"><div class="q">What's the actual novel contribution?</div><div class="a">Not a new model &mdash; a <i>system</i>: dual engines under one interface + co-designed concurrency/latency as measured SLA properties + a bug audit as part of the empirical result, not just cleanup.</div></div>
-<div class="qa"><div class="q">Biggest limitation / future work?</div><div class="a">Distance term uses raw values, not trend-aware &mdash; hurts gradual-degradation tasks specifically. Also: adaptive engine selection (escalate to AE only on borderline DMD scores).</div></div>
-</div>
-</div>
-
-<div class="footer-strip">Sections map to paper: 1&rarr;I &nbsp;2&rarr;III-A/B &nbsp;3&rarr;III-C &nbsp;4&rarr;III-D &nbsp;5&rarr;III-E &nbsp;6&rarr;IV &nbsp;7&rarr;V (Tables I&ndash;III) &nbsp;8&rarr;defense prep, not in paper</div>
-
+<h1>SACE &mdash; Defense Cheat Sheet</h1>
+<div class="subtitle">Lifetime False-Alarm Control for Streaming Anomaly Detection over Machine Fleets</div>
+<div class="thesis"><b>Thesis (say this first):</b> Operators experience alarms per machine, but detectors are calibrated per sample. SACE limits the chance that a healthy machine <i>ever</i> raises a false alarm, and still warns 30+ cycles before failure on 88.5% of simulated engines, at 200,000 samples/s in one process.</div>
+<div class="cols"><div class="block"><h2>1 &middot; The Problem</h2><ul><li><b>Load moves sensors</b> more than faults do.</li><li><b>Healthy machines differ</b> from each other.</li><li><b>Samples are correlated</b>, so a per-sample false-alarm rate says little about a machine's whole life.</li></ul></div><div class="block"><h2>2 &middot; Method in 5 steps</h2><ul><li><b>Context:</b> subtract what operating conditions predict (quadratic ridge).</li><li><b>Whiten:</b> make sensors uncorrelated within a machine.</li><li><b>Self-reference:</b> compare with this machine's own baseline, including how unsure that baseline is.</li><li><b>Evidence:</b> level and dynamics views, at 4 memory lengths.</li><li><b>Calibrate</b> on whole machines.</li></ul><p>Fit is closed form. Scoring is recursive: no stored windows. NumPy only.</p></div><div class="block"><h2>3 &middot; The Guarantee</h2><p>For <i>n</i> held-out healthy machines, take each one's <b>highest</b> lifetime score. Threshold = the &lceil;(n+1)(1&minus;&alpha;)&rceil;-th smallest.</p><div class="formula">P(healthy machine ever alarms) &le; &alpha;</div><p>No distribution assumed; correlation within a machine is allowed. <b>Needs:</b> new machines exchangeable with calibration ones, with similar lifetimes. &alpha;=10% needs at least 9 machines.</p></div><div class="block"><h2>4 &middot; Why Self-Reference</h2><p>An offset <i>b</i> ~ N(0, &Lambda;) per machine gives a closed-form posterior mean and variance. The variance matters: without it, early baseline error inflated the threshold and development-seed detection was <span class="num">21%</span>; with it, <span class="num">96%</span>.</p><p>Removing self-reference cuts AUC 0.980&rarr;0.945 and detection 88.5%&rarr;66.5%.</p></div><div class="block"><h2>5 &middot; Audit of v1 (own it openly)</h2><ul><li><b>Labels:</b> 3000 rows labelled near-failure, only 307 were.</li><li><b>Fusion:</b> harmonic mean ignored the networks; LSTM and Dense results were identical.</li><li><b>STL never ran:</b> window shorter than two periods.</li><li><b>Silenced faults:</b> 50 flags, then quiet.</li><li><b>Latency</b> excluded queueing.</li><li><b>Leakage:</b> shuffled overlapping windows; 22% of test windows spanned two engines.</li></ul></div><div class="block"><h2>6 &middot; Protocol</h2><ul><li>Split by <b>whole engine</b>: 40% fit, 30% calibrate, 30% evaluate; 5 seeds.</li><li>Healthy = more than 125 cycles left. Detected = alarm with 30+ cycles left.</li><li>Every method gets the same calibration; "+ context" baselines also get SACE's context removal.</li><li>83 regression tests.</li></ul></div></div>
+<table class="k"><caption style="font-size:7.4pt; font-weight:bold; text-align:left; margin-bottom:2pt;">7 &middot; Key Numbers (memorize these)</caption>
+<thead><tr><th>Method (mean of C-MAPSS FD001&ndash;FD004, simulated)</th><th style="text-align:right">AUC-ROC</th><th>Warned 30+ cycles ahead</th><th>Lifetime false alarms (target &le;10%)</th></tr></thead><tbody>
+<tr><td><b>SACE</b></td><td style="text-align:right"><b>0.980</b></td><td><b>88.5%</b></td><td>8.0%</td></tr><tr><td>Isolation Forest + context</td><td style="text-align:right">0.964</td><td>83.5%</td><td>9.5%</td></tr><tr><td>LSTM AE + context</td><td style="text-align:right">0.957</td><td>72.2%</td><td>8.9%</td></tr><tr><td>v1 LSTM AE / DMD (repaired)</td><td style="text-align:right">0.930 / 0.929</td><td>69.2% / 69.5%</td><td>8.0% / 8.4%</td></tr><tr><td>Age only (no sensors)</td><td style="text-align:right">0.844</td><td>52.3%</td><td>10.1%</td></tr>
+<tr><td><b>Streaming, queueing included</b></td><td colspan="3">SACE: 200,000/s, p99 14.4 ms &nbsp;|&nbsp; v1 DMD: saturates near 650/s; at 1,000/s p99 is 1.3 s</td></tr>
+</tbody></table>
+<div class="cols" style="margin-top:6pt;"><div style="margin:0"><h2>8 &middot; Anticipated Q&amp;A</h2><div class="qa"><div class="q">What is new?</div><div class="a">The combination: context removal, per-machine posterior and <i>lifetime-level</i> conformal calibration. Each part is known: maximum-per-run calibration is already used for robots and diffusion models, and ConfGuard calibrates on whole C-MAPSS engines. Our limited search found no earlier method with all three parts.</div></div><div class="qa"><div class="q">Is it always best?</div><div class="a">No. Isolation Forest warns on more engines in FD003 (86.7 vs 84.7%) and FD004 (82.1 vs 77.9%).</div></div><div class="qa"><div class="q">Is it just detecting old engines?</div><div class="a">No. Age alone gets AUC 0.844, so plain AUC flatters every method. Comparing only cycles of similar age, age drops to 0.553, SACE keeps 0.967 and Isolation Forest 0.935. This check was added after the main results.</div></div><div class="qa"><div class="q">Why not a deep model?</div><div class="a">With the same context removal the LSTM AE scores lower (0.957), and it has no per-machine baseline.</div></div><div class="qa"><div class="q">Why keep the dynamics view if NASA detection is 95.1% without it?</div><div class="a">Without it, changes in dynamics are almost missed (5.6% vs 100% on synthetic faults). We did not change the default after seeing test results.</div></div><div class="qa"><div class="q">Is C-MAPSS real data?</div><div class="a">No, it is a NASA simulation. Field data is the main next step.</div></div><div class="qa"><div class="q">Synthetic false alarms are 12%, above 10%?</div><div class="a">Within sampling error (about 3 points); the bound holds on average over calibration draws.</div></div><div class="qa"><div class="q">Where is the "big data"?</div><div class="a">State is per machine, so it shards by hash: 0.38, 0.76, 1.30 million/s with 1, 2, 4 processes on one PC. Multi-node is untested.</div></div><div class="qa"><div class="q">Is the speed comparison fair?</div><div class="a">It compares designs: v1 scores one window per call, SACE batches whatever is waiting. Same pacing and queue limit.</div></div><div class="qa"><div class="q">Biggest limitations?</div><div class="a">No field data; slow legitimate drift eventually alarms; a fault in the first 30 samples is partly learned as normal.</div></div></div></div>
+<div class="footer-strip">Sections map to paper v2: 1&rarr;I &nbsp;2&ndash;4&rarr;IV &nbsp;5&rarr;II &nbsp;6&ndash;7&rarr;V &nbsp;8&rarr;V&ndash;VI</div>
 </body>
 </html>

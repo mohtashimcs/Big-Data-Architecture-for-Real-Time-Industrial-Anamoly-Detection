@@ -3,17 +3,18 @@ Evaluation Matrix & Anomaly Engine.
 
 1. Composite Scoring Function -- fuses two independent normal-cy signals
    per window into one anomaly score via the (epsilon-guarded) **harmonic
-   mean**:
+   mean** (v1) or a calibrated maximum (default):
      - a Euclidean-distance term: how far the window's sensor vectors sit
        from the nearest known-normal operating-regime centroid.
      - a localized-reconstruction-error term: whatever per-window error an
        analytics engine already produced (`AnomalyResult.score` from either
        `DMDSTLDetector` or `AutoencoderDetector` -- this module is engine
        agnostic and only consumes a scalar).
-   The harmonic mean is used rather than the arithmetic mean because it is
-   dominated by the smaller of the two inputs: a window only scores low if
-   it is *both* close to a normal regime *and* reconstructs/predicts well,
-   so neither signal alone can mask a genuine anomaly.
+   Caution: a harmonic mean is dominated by the SMALLER input, so the window
+   scores low if EITHER term is low, and on unscaled inputs the smaller term
+   replaces the other entirely. The default is therefore `fusion="max"`:
+   z-score each term on normal data and keep the larger, so either signal can
+   raise the score. `fusion="harmonic"` reproduces v1.
 
 2. Dynamic Thresholding -- a rolling, robust baseline of recent composite
    scores (deliberately excluding scores already flagged anomalous, so the
@@ -134,7 +135,7 @@ class DynamicThresholder:
         percentile: float = 99.5,
         min_history: int = 30,
         eps: float = _EPS,
-        stuck_run_length: int = 50,
+        stuck_run_length: int | None = None,
     ) -> None:
         if method not in ("zscore", "percentile"):
             raise ValueError(f"method must be 'zscore' or 'percentile', got {method!r}")
@@ -144,7 +145,10 @@ class DynamicThresholder:
         self.percentile = percentile
         self.min_history = min_history
         self.eps = eps
-        # A real anomaly is episodic; `stuck_run_length` consecutive flags in a
+        # Off by default: recalibrating on a long run of flags also silences a
+        # persistent fault, which is the case that matters most. Enable it only
+        # when drift is expected and faults are known to be brief.
+        # Rationale when enabled: a real anomaly is episodic; `stuck_run_length` consecutive flags in a
         # row is far more consistent with a *stale baseline* (the stream's
         # normal operating point has drifted since calibration) than with one
         # sustained anomaly. Past this run length, force a recalibration --
@@ -154,7 +158,7 @@ class DynamicThresholder:
         # the threshold stays wrong forever.
         self.stuck_run_length = stuck_run_length
         self._history: deque[float] = deque(maxlen=lookback)
-        self._recent_scores: deque[float] = deque(maxlen=stuck_run_length)
+        self._recent_scores: deque[float] = deque(maxlen=stuck_run_length or 1)
         self._consecutive_flags = 0
 
     def warm_start(self, scores: np.ndarray) -> None:
@@ -183,7 +187,7 @@ class DynamicThresholder:
             self._consecutive_flags = 0
         else:
             self._consecutive_flags += 1
-            if self._consecutive_flags >= self.stuck_run_length:
+            if self.stuck_run_length and self._consecutive_flags >= self.stuck_run_length:
                 # Replace the stale baseline outright with the recent run: a
                 # single drip-fed sample would barely nudge a large rolling
                 # mean/std, so a full swap is what actually lets the
@@ -203,7 +207,12 @@ class DynamicThresholder:
 class CompositeScoringEngine:
     """Ties reference centroids + harmonic composite + dynamic thresholding together."""
 
-    def __init__(self, k_centroids: int = 8, thresholder: DynamicThresholder | None = None) -> None:
+    def __init__(self, k_centroids: int = 8, thresholder: DynamicThresholder | None = None,
+                 fusion: str = "max") -> None:
+        if fusion not in ("max", "harmonic"):
+            raise ValueError(f"fusion must be 'max' or 'harmonic', got {fusion!r}")
+        self.fusion = fusion
+        self._norm = ((0.0, 1.0), (0.0, 1.0))  # (mean, std) of distance and local error
         self.k_centroids = k_centroids
         self.thresholder = thresholder or DynamicThresholder()
         self._ref: ReferenceCentroids | None = None
@@ -217,17 +226,27 @@ class CompositeScoringEngine:
         if warm_start_errors is not None:
             distances = np.array([nearest_centroid_distance(w, self._ref) for w in normal_windows])
             n = min(len(distances), len(warm_start_errors))
+            self._norm = tuple(
+                (float(np.mean(v)), max(float(np.std(v)), _EPS))
+                for v in (distances, np.asarray(warm_start_errors))
+            )
             warm_scores = [
-                harmonic_composite(distances[i], warm_start_errors[i]) for i in range(n)
+                self._fuse(distances[i], warm_start_errors[i]) for i in range(n)
             ]
             self.thresholder.warm_start(np.array(warm_scores))
         return self
+
+    def _fuse(self, distance: float, local_error: float) -> float:
+        if self.fusion == "harmonic":
+            return harmonic_composite(distance, local_error)
+        (dm, ds), (em, es) = self._norm
+        return float(max((distance - dm) / ds, (local_error - em) / es))
 
     def score(self, window: np.ndarray, local_error: float) -> CompositeScore:
         if not self.is_fitted:
             raise RuntimeError("CompositeScoringEngine must be fit() before scoring")
         distance = nearest_centroid_distance(window, self._ref)
-        composite = harmonic_composite(distance, local_error)
+        composite = self._fuse(distance, local_error)
         is_anomaly, threshold = self.thresholder.evaluate(composite)
         return CompositeScore(
             distance=distance, local_error=local_error, composite=composite,

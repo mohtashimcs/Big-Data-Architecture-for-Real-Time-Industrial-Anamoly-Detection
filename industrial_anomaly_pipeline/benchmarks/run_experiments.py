@@ -56,24 +56,43 @@ SLA_MS = 20.0
 # --------------------------------------------------------------------------- #
 # Windowing helpers (self-contained; no cross-import from the Phase 1/2 src/)
 # --------------------------------------------------------------------------- #
-def make_windows(array: np.ndarray, window_size: int, stride: int = 1) -> np.ndarray:
+def window_starts(groups: np.ndarray, window_size: int, stride: int = 1) -> list[int]:
+    """Start rows of windows that lie entirely inside one machine's recording."""
+    edges = np.flatnonzero(np.r_[True, groups[1:] != groups[:-1], True])
+    return [s for a, b in zip(edges[:-1], edges[1:]) for s in range(a, b - window_size + 1, stride)]
+
+
+def make_windows(array: np.ndarray, window_size: int, stride: int = 1,
+                 groups: np.ndarray | None = None) -> np.ndarray:
     t = array.shape[0]
+    if groups is not None:
+        return np.stack([array[s:s + window_size] for s in window_starts(groups, window_size, stride)])
     if t < window_size:
         raise ValueError(f"series length {t} shorter than window_size {window_size}")
     starts = range(0, t - window_size + 1, stride)
     return np.stack([array[s:s + window_size] for s in starts])
 
 
-def window_labels(labels: np.ndarray, window_size: int, stride: int = 1) -> np.ndarray:
-    starts = range(0, len(labels) - window_size + 1, stride)
+def window_labels(labels: np.ndarray, window_size: int, stride: int = 1,
+                  groups: np.ndarray | None = None) -> np.ndarray:
+    starts = (range(0, len(labels) - window_size + 1, stride) if groups is None
+              else window_starts(groups, window_size, stride))
     return np.array([int(labels[s:s + window_size].max()) for s in starts])
 
 
-def train_val_split(windows: np.ndarray, val_frac: float, seed: int = 42) -> tuple[np.ndarray, np.ndarray]:
-    rng = np.random.default_rng(seed)
-    idx = rng.permutation(len(windows))
+def train_val_split(windows: np.ndarray, val_frac: float, seed: int = 42,
+                    owners: np.ndarray | None = None, gap: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Hold out whole machines (`owners`), or the tail of a single recording.
+
+    Shuffling overlapping windows would put near-copies of the training data
+    in validation. `gap` drops that many windows between the two parts.
+    """
+    if owners is not None:
+        ids = np.random.default_rng(seed).permutation(np.unique(owners))
+        held = np.isin(owners, ids[:max(1, int(len(ids) * val_frac))])
+        return windows[~held], windows[held]
     n_val = max(1, int(len(windows) * val_frac))
-    return windows[idx[n_val:]], windows[idx[:n_val]]
+    return windows[:len(windows) - n_val - gap], windows[-n_val:]
 
 
 # --------------------------------------------------------------------------- #
@@ -220,10 +239,13 @@ def run_dataset_experiments(
     dataset_name: str, loaded: LoadedDataset, window_size: int, stride: int, quick: bool,
 ) -> list[dict[str, Any]]:
     normal_array, test_array = loaded.to_replay_arrays()
-    normal_windows = make_windows(normal_array, window_size, stride)
-    train_windows, val_windows = train_val_split(normal_windows, val_frac=0.15)
-    test_windows = make_windows(test_array, window_size, stride)
-    test_labels = window_labels(loaded.test_labels, window_size, stride)
+    ng, tg = loaded.normal_groups, loaded.test_groups
+    normal_windows = make_windows(normal_array, window_size, stride, ng)
+    owners = None if ng is None else ng[window_starts(ng, window_size, stride)]
+    train_windows, val_windows = train_val_split(
+        normal_windows, val_frac=0.15, owners=owners, gap=window_size // stride)
+    test_windows = make_windows(test_array, window_size, stride, tg)
+    test_labels = window_labels(loaded.test_labels, window_size, stride, tg)
 
     logger.info(
         "[%s] windows: train=%d val=%d test=%d (anomaly_rate=%.1f%%)",
@@ -267,7 +289,7 @@ def run_stress_suite(
     )
     for dataset_name, loaded in datasets.items():
         normal_array, _ = loaded.to_replay_arrays()
-        train_windows = make_windows(normal_array, window_size, stride=window_size)
+        train_windows = make_windows(normal_array, window_size, stride=window_size, groups=loaded.normal_groups)
         for engine_name, builder in (
             ("dmd_stl_fast_track", lambda: DMDSTLDetector(stl_period=window_size, dmd_rank=8)),
             ("lstm_autoencoder", lambda: AutoencoderDetector(

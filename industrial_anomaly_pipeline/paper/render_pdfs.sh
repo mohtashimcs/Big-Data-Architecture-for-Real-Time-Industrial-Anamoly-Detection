@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Regenerates research_paper.pdf (IEEE two-column) and defense_cheat_sheet.pdf
-# (one page) from their HTML sources using headless Chromium's built-in
+# Regenerates research_paper_v2.pdf and defense_cheat_sheet.pdf (one page)
+# from their HTML sources (run `node build_v2.js` first) using headless Chromium's built-in
 # print-to-pdf. No Python/LaTeX dependency -- just a Chromium/Chrome binary.
 #
 # Usage:
@@ -17,6 +17,9 @@ find_chrome() {
     "$(command -v chromium-browser 2>/dev/null || true)"
     "$(command -v google-chrome 2>/dev/null || true)"
   )
+  # Windows install path contains spaces, so it is tested before the word-split loop.
+  local win="/c/Program Files/Google/Chrome/Application/chrome.exe"
+  if [ -z "${CHROME_PATH:-}" ] && [ -x "$win" ]; then echo "$win"; return 0; fi
   for pattern in "${candidates[@]}"; do
     [ -z "$pattern" ] && continue
     for c in $pattern; do
@@ -32,11 +35,14 @@ CHROME="$(find_chrome)" || {
   exit 1
 }
 echo "using $CHROME"
+# Chrome needs absolute paths, in Windows form under Git Bash.
+OUT="$(pwd -W 2>/dev/null || pwd)"
+URL="file:///$(printf %s "${OUT#/}" | sed 's/ /%20/g')"
 
 "$CHROME" --headless=new --disable-gpu --no-sandbox --no-pdf-header-footer \
-  --print-to-pdf=research_paper.pdf ieee_paper.html
-echo "wrote research_paper.pdf"
+  --print-to-pdf="$OUT/research_paper_v2.pdf" "$URL/research_paper_v2.html"
+echo "wrote research_paper_v2.pdf"
 
 "$CHROME" --headless=new --disable-gpu --no-sandbox --no-pdf-header-footer \
-  --print-to-pdf=defense_cheat_sheet.pdf defense_cheat_sheet.html
+  --print-to-pdf="$OUT/defense_cheat_sheet.pdf" "$URL/defense_cheat_sheet.html"
 echo "wrote defense_cheat_sheet.pdf"

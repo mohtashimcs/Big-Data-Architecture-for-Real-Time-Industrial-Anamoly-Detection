@@ -25,6 +25,7 @@ Supported sources:
 """
 from __future__ import annotations
 
+import ast
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,6 +47,10 @@ class LoadedDataset:
     normal_df: pd.DataFrame  # sensors only, all rows are "normal"
     test_df: pd.DataFrame  # sensors only
     test_labels: np.ndarray  # 0/1, aligned row-for-row with test_df
+    # Which machine each row came from; windows must never span two machines.
+    # None means the whole split is one continuous recording.
+    normal_groups: Optional[np.ndarray] = None
+    test_groups: Optional[np.ndarray] = None
 
     def to_replay_arrays(self) -> tuple[np.ndarray, np.ndarray]:
         """Convenience: (normal_array, test_array) ready to hand to a
@@ -105,16 +110,19 @@ def load_nasa_cmapss(
     """
     C-MAPSS ships as whitespace-separated .txt files with no header. Train
     split (healthy engines early in life) is used as pure "normal"
-    operation; the last `anomaly_horizon_cycles` of each test unit's
-    run-to-failure trajectory are labeled anomalous (near-failure
-    degradation).
+    operation. Test trajectories are truncated BEFORE failure, so the
+    remaining life at the last observed cycle comes from RUL_<subset>.txt; a
+    row is anomalous when its true remaining life is below
+    `anomaly_horizon_cycles`. (Labelling the last rows of every test unit
+    instead, as v1 did, marks mostly healthy engines as failing.)
     """
     root = data_root or _resolve_data_root("data/nasa_cmapss")
     train_path = root / f"train_{subset}.txt"
     test_path = root / f"test_{subset}.txt"
-    if not train_path.exists() or not test_path.exists():
+    rul_path = root / f"RUL_{subset}.txt"
+    if not (train_path.exists() and test_path.exists() and rul_path.exists()):
         raise FileNotFoundError(
-            f"Expected C-MAPSS files at {train_path} and {test_path}. "
+            f"Expected C-MAPSS files at {train_path}, {test_path} and {rul_path}. "
             "Download from Kaggle (NASA Turbofan Engine Degradation "
             "Simulation) and place them under data/nasa_cmapss/."
         )
@@ -135,9 +143,9 @@ def load_nasa_cmapss(
     test_df = _sanitize(test_df, sensor_cols)
 
     max_cycle = test_df.groupby("unit_id")["cycle"].transform("max")
-    test_labels = (
-        (max_cycle - test_df["cycle"] < anomaly_horizon_cycles).astype(int).to_numpy()
-    )
+    final_rul = pd.read_csv(rul_path, sep=r"\s+", header=None)[0].to_numpy()
+    true_rul = final_rul[test_df["unit_id"].to_numpy() - 1] + (max_cycle - test_df["cycle"]).to_numpy()
+    test_labels = (true_rul < anomaly_horizon_cycles).astype(int)
 
     # C-MAPSS train trajectories run every unit to failure -- the raw train
     # split is NOT purely healthy operation, it silently includes the same
@@ -164,6 +172,8 @@ def load_nasa_cmapss(
         normal_df=normal_df,
         test_df=test_sensors_df,
         test_labels=test_labels,
+        normal_groups=train_df["unit_id"].to_numpy(),
+        test_groups=test_df["unit_id"].to_numpy(),
     )
 
 
@@ -207,7 +217,7 @@ def load_smap_msl(
         test_arr = np.load(test_dir / f"{chan_id}.npy")
 
         chan_labels = np.zeros(len(test_arr), dtype=int)
-        for start, end in eval(row["anomaly_sequences"]):  # e.g. "[[100,200]]"
+        for start, end in ast.literal_eval(row["anomaly_sequences"]):  # e.g. "[[100,200]]"
             chan_labels[start:end] = 1
 
         normal_chunks.append(train_arr)

@@ -1,5 +1,7 @@
 # Scalable Big Data Architecture for Real-Time Industrial Anomaly Detection in Multivariate Time-Series
 
+> **Superseded by `research_paper_v2.md`.** The accuracy figures below are invalid; see Section II there.
+
 *Author Name¹*
 *¹Affiliation / Institution (to be completed by the author)*
 

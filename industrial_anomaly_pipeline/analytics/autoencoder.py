@@ -133,6 +133,7 @@ class AutoencoderDetector(BaseAnomalyDetector):
         self._n_features: int | None = None
         self._window_size: int | None = None
         self._channel_mean: np.ndarray | None = None
+        self._channel_std: np.ndarray | None = None
         self._quantized = False
 
     # ------------------------------------------------------------------- #
@@ -142,7 +143,14 @@ class AutoencoderDetector(BaseAnomalyDetector):
         normal_windows = self._validate_fit_input(normal_windows)
         self._n_features = normal_windows.shape[2]
         self._window_size = normal_windows.shape[1]
-        self._channel_mean = normal_windows.reshape(-1, self._n_features).mean(axis=0)
+        # Standardise: on raw units the loss is dominated by whichever channel has
+        # the largest magnitude, and the network never learns the others.
+        flat = normal_windows.reshape(-1, self._n_features).astype(np.float64)
+        self._channel_mean = flat.mean(axis=0).astype(np.float32)
+        std = flat.std(axis=0)
+        constant = std <= 1e-6 * np.abs(self._channel_mean) + 1e-12
+        self._channel_std = np.where(constant, 1.0, std).astype(np.float32)
+        normal_windows = (normal_windows - self._channel_mean) / self._channel_std
 
         rng = np.random.default_rng(self.seed)
         idx = rng.permutation(len(normal_windows))
@@ -282,6 +290,7 @@ class AutoencoderDetector(BaseAnomalyDetector):
         window = self._prepare_window(window)
         self.model.eval()  # idempotent guard: never score with dropout/BN in train mode
         with torch.no_grad():  # critical: no autograd graph retained across the streaming hot path
+            window = (window - self._channel_mean) / self._channel_std
             x = torch.from_numpy(window).unsqueeze(0).to(self.device)
             recon = self.model(x)
             mse = torch.mean((recon - x) ** 2).item()

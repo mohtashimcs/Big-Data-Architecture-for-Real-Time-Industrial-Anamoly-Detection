@@ -47,6 +47,7 @@ class WindowMeta:
     end_sequence_id: int
     ingest_latency_ms: float  # wall-clock: first packet emission -> window completion
     contains_synthetic_anomaly: bool
+    last_packet_timestamp: float = 0.0  # emission time of the newest packet; use for true decision latency
 
 
 WindowHandler = Callable[[str, np.ndarray, WindowMeta], None]
@@ -157,6 +158,7 @@ class StreamConsumer:
             end_sequence_id=window_packets[-1].sequence_id,
             ingest_latency_ms=(time.time() - window_packets[0].timestamp) * 1000.0,
             contains_synthetic_anomaly=any(p.is_synthetic_anomaly for p in window_packets),
+            last_packet_timestamp=window_packets[-1].timestamp,
         )
         self._window_counts[packet.producer_id] += 1
 

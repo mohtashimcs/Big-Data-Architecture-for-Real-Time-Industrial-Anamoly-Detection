@@ -68,7 +68,7 @@ autoencoder:
   early_stopping_patience: 5
 
 fast_backend:
-  # VersaGuardian-style fast mathematical backend
+  # fast mathematical backend
   stl_period: 30             # seasonal period for STL, ~ one window
   dmd_rank: 10                # truncation rank for Dynamic Mode Decomposition
   dmd_window: 30               # snapshot window length fed to DMD

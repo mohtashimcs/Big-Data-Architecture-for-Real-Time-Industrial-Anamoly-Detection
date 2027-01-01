@@ -6,6 +6,7 @@
     "build": "node build_paper.js"
   },
   "dependencies": {
-    "docx": "^9.7.1"
+    "docx": "^9.7.1",
+    "temml": "^0.14.1"
   }
 }
